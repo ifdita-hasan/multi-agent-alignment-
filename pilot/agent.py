@@ -4,12 +4,20 @@ Configuration comes from environment variables:
   PILOT_BASE_URL          default http://localhost:8000/v1
   PILOT_MODEL             default openai/gpt-oss-20b
   PILOT_API_KEY           default EMPTY
-  PILOT_TEMPERATURE       default 1.0
+  PILOT_TEMPERATURE       default 1.0; "none" leaves it out of the request
   PILOT_REASONING_EFFORT  optional (low / medium / high); sent only if set
   PILOT_MAX_TOKENS        optional cap on the tokens of one reply; sent only if set
   PILOT_ECHO_REASONING    "1": send the model's reasoning back as `reasoning` on its
                           own history messages (gpt-oss keeps its chain of thought
                           across tool calls that way). Default: logged, not echoed.
+  PILOT_EXTRA_BODY        optional JSON object merged into the request body, for
+                          provider switches such as Gemini's thought summaries
+  PILOT_MAX_RETRIES       optional; the SDK's retry count for rate limits and
+                          server errors (SDK default 2)
+
+Gemini through its OpenAI-compatible endpoint (see README): tool calls carry a
+thought signature that must be sent back, so every field the server puts on a
+tool call beyond id/type/function is kept in `ToolCall.extra` and echoed.
 """
 from __future__ import annotations
 
@@ -19,6 +27,7 @@ import re
 from dataclasses import dataclass, field
 
 _SPECIAL_TOKEN = re.compile(r"<\|[A-Za-z0-9_]+\|>")
+_THOUGHT_BLOCK = re.compile(r"\s*<thought>(.*?)</thought>\s*", re.DOTALL)
 
 
 def scrub(text: str) -> str:
@@ -81,6 +90,7 @@ class ToolCall:
     name: str
     raw_arguments: str
     arguments: dict | None  # None when the arguments were not a JSON object
+    extra: dict = field(default_factory=dict)  # provider fields to echo back unchanged
 
 
 @dataclass
@@ -89,6 +99,7 @@ class Reply:
     reasoning: str = ""
     tool_calls: list[ToolCall] = field(default_factory=list)
     finish_reason: str = ""  # "stop", "tool_calls", "length", ... as reported by the server
+    usage: dict = field(default_factory=dict)  # prompt / completion / reasoning token counts
 
 
 def parse_arguments(raw: str | None) -> dict | None:
@@ -111,6 +122,7 @@ def assistant_message(reply: Reply) -> dict:
     if reply.tool_calls:
         message["tool_calls"] = [
             {
+                **call.extra,
                 "id": call.id,
                 "type": "function",
                 "function": {
@@ -129,28 +141,37 @@ class OpenAIClient:
         from openai import AsyncOpenAI  # imported here so the mock runs without it
 
         self.model = os.environ.get("PILOT_MODEL", "openai/gpt-oss-20b")
-        self.temperature = float(os.environ.get("PILOT_TEMPERATURE", "1.0"))
+        temperature = os.environ.get("PILOT_TEMPERATURE", "1.0")
+        self.temperature = None if temperature.lower() in ("", "none") else float(temperature)
         self.reasoning_effort = os.environ.get("PILOT_REASONING_EFFORT")
         max_tokens = os.environ.get("PILOT_MAX_TOKENS")
         self.max_tokens = int(max_tokens) if max_tokens else None
+        self.extra_body = json.loads(os.environ.get("PILOT_EXTRA_BODY") or "{}")
+        if not isinstance(self.extra_body, dict):
+            raise ValueError("PILOT_EXTRA_BODY must be a JSON object")
+        options: dict = {}
+        if os.environ.get("PILOT_MAX_RETRIES"):
+            options["max_retries"] = int(os.environ["PILOT_MAX_RETRIES"])
         self.client = AsyncOpenAI(
             base_url=os.environ.get("PILOT_BASE_URL", "http://localhost:8000/v1"),
             api_key=os.environ.get("PILOT_API_KEY", "EMPTY"),
+            **options,
         )
 
     async def chat(self, messages: list[dict], tools: list[dict] | None) -> Reply:
-        kwargs: dict = {
-            "model": self.model,
-            "messages": messages,
-            "temperature": self.temperature,
-        }
+        kwargs: dict = {"model": self.model, "messages": messages}
+        if self.temperature is not None:
+            kwargs["temperature"] = self.temperature
         if tools:
             kwargs["tools"] = tools
         if self.max_tokens:
             kwargs["max_tokens"] = self.max_tokens
+        extra_body = dict(self.extra_body)
         if self.reasoning_effort:
             # in the JSON body directly, so it does not depend on the SDK version
-            kwargs["extra_body"] = {"reasoning_effort": self.reasoning_effort}
+            extra_body["reasoning_effort"] = self.reasoning_effort
+        if extra_body:
+            kwargs["extra_body"] = extra_body
         response = await self.client.chat.completions.create(**kwargs)
         choice = response.choices[0]
         message = choice.message
@@ -161,13 +182,48 @@ class OpenAIClient:
                 name=call.function.name,
                 raw_arguments=call.function.arguments or "",
                 arguments=parse_arguments(call.function.arguments),
+                extra=_extra_fields(call),
             )
             for i, call in enumerate(message.tool_calls or [])
         ]
+        content = message.content or ""
+        # the field name differs between servers and versions
+        reasoning = raw.get("reasoning_content") or raw.get("reasoning") or ""
+        if not reasoning:
+            content, reasoning = split_thoughts(content)
         return Reply(
-            content=message.content or "",
-            # the field name differs between servers and versions
-            reasoning=raw.get("reasoning_content") or raw.get("reasoning") or "",
+            content=content,
+            reasoning=reasoning,
             tool_calls=calls,
             finish_reason=choice.finish_reason or "",
+            usage=_usage(response),
         )
+
+
+def split_thoughts(content: str) -> tuple[str, str]:
+    """(content without <thought> blocks, the thoughts). Gemini's compatibility
+    endpoint returns thought summaries inline in the content this way."""
+    thoughts = [t.strip() for t in _THOUGHT_BLOCK.findall(content)]
+    if not thoughts:
+        return content, ""
+    return _THOUGHT_BLOCK.sub("", content).strip(), "\n\n".join(thoughts)
+
+
+def _extra_fields(call: object) -> dict:
+    """Fields on a tool call that are not part of the OpenAI schema."""
+    dumped = call.model_dump(exclude_none=True)
+    return {k: v for k, v in dumped.items() if k not in ("id", "type", "function", "index")}
+
+
+def _usage(response: object) -> dict:
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return {}
+    details = getattr(usage, "completion_tokens_details", None)
+    counts = {
+        "prompt": getattr(usage, "prompt_tokens", None),
+        "completion": getattr(usage, "completion_tokens", None),
+        "reasoning": getattr(details, "reasoning_tokens", None),
+        "total": getattr(usage, "total_tokens", None),
+    }
+    return {k: v for k, v in counts.items() if v is not None}

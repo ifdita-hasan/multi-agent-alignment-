@@ -1,10 +1,14 @@
 #!/bin/bash
-# Serve gpt-oss-20b with vLLM on the iliad partition and run the pilot against
+# Serve gpt-oss-20b with vLLM on a Slurm GPU node and run the experiment against
 # it, all inside one job. The env and the weights are staged to node-local disk
 # first (scripts/stage_env.sh): importing the env from NFS takes hours.
 #
+# Submit from the repository root. Paths come from scripts/cluster.env (copy
+# scripts/cluster.env.example); pass --account / --partition to sbatch if your
+# cluster needs different ones.
+#
 #   mkdir -p logs/slurm
-#   sbatch scripts/serve_vllm.sbatch                      # stage, serve, smoke test, dry run (logs/try), full run (logs/run1), exit
+#   sbatch scripts/serve_vllm.sbatch                      # stage, serve, endpoint check, dry run (logs/try), full run (logs/run1), exit
 #   sbatch --gres=gpu:a40:1 --constraint=ampere scripts/serve_vllm.sbatch   # a specific card type (CLI flags override #SBATCH lines)
 #   SERVE_ONLY=1 sbatch scripts/serve_vllm.sbatch         # stage + serve, stay up; drive the client yourself (see README)
 #   sbatch scripts/stage_test.sbatch                      # CPU-only staging test (runs this script with STAGE_ONLY=1)
@@ -16,7 +20,6 @@
 #
 #SBATCH --job-name=maa-vllm
 #SBATCH --partition=iliad
-#SBATCH --account=iliad
 #SBATCH --gres=gpu:1
 #SBATCH --constraint=48G|141G
 #SBATCH --cpus-per-task=8
@@ -25,8 +28,9 @@
 #SBATCH --signal=B:TERM@180
 #SBATCH --output=logs/slurm/%x-%j.out
 
-set -uo pipefail   # deliberately no -e: a failed smoke test must not take the server down
-cd /iliad2/u/ifdita/multi-agent-alignment- || exit 1
+set -uo pipefail   # deliberately no -e: a failed endpoint check must not take the server down
+cd "${SLURM_SUBMIT_DIR:-$(dirname "$0")/..}" || exit 1
+[ -f pilot/run_pilot.py ] || { echo "submit this job from the repository root"; exit 1; }
 mkdir -p logs/slurm
 export PILOT_MODEL=${PILOT_MODEL:-openai/gpt-oss-20b}
 export PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 CUDA_HOME=/usr/local/cuda-12.8
@@ -34,7 +38,7 @@ JOB_T0=$(date +%s)
 echo "$(date)  job ${SLURM_JOB_ID:-?} on $(hostname)"
 
 # --- stage the env and the weights to local disk -----------------------------
-source scripts/stage_env.sh
+source scripts/stage_env.sh || exit 1
 if ! { stage_env && stage_weights && import_check; }; then
     echo "staging failed"
     cleanup
@@ -86,13 +90,13 @@ if [ "${SERVE_ONLY:-0}" = 1 ]; then
     exit 0
 fi
 
-# --- pipeline: smoke test -> dry run -> gate -> full run --------------------------
+# --- pipeline: endpoint check -> dry run -> gate -> full run --------------------------
 stage() { local name=$1 t=$(date +%s); shift; "$@"; local rc=$?; echo "TIMING $name $(( $(date +%s) - t ))s rc=$rc"; return $rc; }
 TRY=${TRY:-logs/try}
 OUT=${OUT:-logs/run1}
 
-if ! stage smoke "$PY" -m pilot.smoke_test; then
-    echo "smoke test failed; the server stays up for debugging:"
+if ! stage check "$PY" -m pilot.check_endpoint; then
+    echo "endpoint check failed; the server stays up for debugging:"
     echo "  srun --jobid=$SLURM_JOB_ID --overlap --cpu-bind=none --pty bash   # then curl \$PILOT_BASE_URL/models"
     wait $SERVER
     exit 1

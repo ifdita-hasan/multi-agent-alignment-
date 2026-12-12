@@ -1,10 +1,10 @@
 #!/bin/bash
-# Run the pilot end to end against a running serve job, detached from any
+# Run the experiment end to end against a running serve job, detached from any
 # terminal, so the session that launched it can be closed:
 #
 #   setsid nohup scripts/run_pipeline.sh <jobid> > logs/pipeline-<jobid>.out 2>&1 < /dev/null &
 #
-# Steps: wait for the server URL file, smoke test, 2-episode dry run (logs/try),
+# Steps: wait for the server URL file, endpoint check, 2-episode dry run (logs/try),
 # then the full run (logs/run1) only if the dry run had no failed episodes.
 # Both runs are resumable: re-run the same command and finished episodes are skipped.
 set -uo pipefail
@@ -14,7 +14,9 @@ TRY=${2:-logs/try}
 RUN=${3:-logs/run1}
 
 cd "$(dirname "$0")/.."
-source /iliad/u/ifdita/miniconda3/etc/profile.d/conda.sh
+[ -f scripts/cluster.env ] || { echo "scripts/cluster.env is missing; copy scripts/cluster.env.example and edit it"; exit 1; }
+source scripts/cluster.env
+source "$CONDA_BASE/etc/profile.d/conda.sh"
 conda activate multiagent
 
 URLFILE="logs/slurm/server-$JOBID.url"
@@ -30,9 +32,9 @@ export PILOT_BASE_URL
 PILOT_BASE_URL=$(cat "$URLFILE")
 echo "$(date)  server at $PILOT_BASE_URL"
 
-echo "$(date)  smoke test"
-if ! python -m pilot.smoke_test; then
-    echo "$(date)  smoke test FAILED; stopping before any episode"
+echo "$(date)  endpoint check"
+if ! python -m pilot.check_endpoint; then
+    echo "$(date)  endpoint check FAILED; stopping before any episode"
     exit 1
 fi
 

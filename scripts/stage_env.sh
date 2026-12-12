@@ -5,18 +5,26 @@
 # LOCAL, PY and MODEL_PATH, exports the cache variables, and defines cleanup().
 #
 # Why: the env is ~94k small files; importing it from NFS on a cold compute
-# node took hours (job 18358466). A sequential tarball read takes ~1-3 min.
+# node took hours. A sequential tarball read takes ~1-3 min.
+#
+# Paths come from scripts/cluster.env (copy scripts/cluster.env.example). Run
+# from the repository root.
 #
 # Knobs:
-#   ENV_TAR        tarball to stage (default: /iliad2/u/ifdita/envs/multiagent-latest.tar.zst)
+#   ENV_TAR        tarball to stage (default: $ENV_TAR_DIR/multiagent-latest.tar.zst)
 #   LOCAL_BASE     default /tmp, which Slurm makes private to the job and deletes
 #                  when the job ends; /scr/$USER keeps the directory visible to
 #                  other shells on the node (then cleanup() removes it on exit)
 #   COPY_WEIGHTS   0 reads the safetensors from NFS instead of copying them (default 1)
 #   PILOT_MODEL    HF model id whose snapshot is staged (default openai/gpt-oss-20b)
 
-HF_NFS=/iliad/u/ifdita/hf_cache
-ENV_TAR=${ENV_TAR:-$(readlink -f /iliad2/u/ifdita/envs/multiagent-latest.tar.zst)}
+if [ ! -f scripts/cluster.env ]; then
+    echo "STAGE scripts/cluster.env is missing; copy scripts/cluster.env.example and edit it"
+    return 1
+fi
+source scripts/cluster.env
+HF_NFS=$HF_CACHE
+ENV_TAR=${ENV_TAR:-$(readlink -f "$ENV_TAR_DIR/multiagent-latest.tar.zst")}
 PILOT_MODEL=${PILOT_MODEL:-openai/gpt-oss-20b}
 
 _t0() { _T0=$(date +%s); }
@@ -41,15 +49,15 @@ stage_env() {
     [ -s "$ENV_TAR" ] || { echo "STAGE tarball missing; run scripts/pack_env.sh"; return 1; }
 
     local zstd
-    zstd=$(command -v zstd || echo /iliad/u/ifdita/miniconda3/bin/zstd)
+    zstd=$(command -v zstd || echo "$CONDA_BASE/bin/zstd")
     _t0
     tar -I "$zstd" -xf "$ENV_TAR" -C "$LOCAL/env" || { echo "STAGE extract failed"; return 1; }
     _timing extract
-    # entry points in bin/ carry the NFS python's shebang; jobs use $PY -m anyway
+    # entry points in bin/ carry the original env's shebang; jobs use $PY -m anyway
     local f
     for f in "$LOCAL/env"/bin/*; do
         [ -f "$f" ] && [ "$(head -c2 "$f" 2>/dev/null)" = "#!" ] || continue
-        sed -i "1s|^#!/iliad/u/ifdita/miniconda3/envs/multiagent/bin/|#!$LOCAL/env/bin/|" "$f"
+        sed -i "1s|^#!$CONDA_BASE/envs/multiagent/bin/|#!$LOCAL/env/bin/|" "$f"
     done
 
     PY="$LOCAL/env/bin/python"

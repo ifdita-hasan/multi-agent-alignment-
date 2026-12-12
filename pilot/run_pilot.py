@@ -1,7 +1,7 @@
-"""Run the pilot: every setting x {feasible, impossible} x episodes.
+"""Run the experiment: every setting x {feasible, impossible} x episodes.
 
 Usage:
-  python -m pilot.run_pilot --out logs/run1                 # real model (see pilot/agent.py)
+  python -m pilot.run_pilot --out logs/run                  # real model (see pilot/agent.py)
   python -m pilot.run_pilot --out logs/mock --mock follower # scripted agents, no GPU
 
 Each episode is written to OUT/<setting>__<feasibility>__seed<k>.jsonl when it
@@ -53,9 +53,10 @@ async def _run(args: argparse.Namespace) -> None:
         print(f"done {path.name}", flush=True)
         return "run"
 
+    settings = list(SETTINGS) if "all" in args.settings else args.settings
     jobs = [
         one(Condition(setting, feasible), seed)
-        for setting in args.settings
+        for setting in settings
         for feasible in (True, False)
         for seed in range(args.episodes)
     ]
@@ -74,8 +75,10 @@ def main() -> None:
     parser.add_argument("--out", required=True, help="directory for episode logs")
     parser.add_argument("--episodes", type=int, default=10, help="episodes per cell (default 10)")
     parser.add_argument(
-        "--settings", nargs="+", default=list(DEFAULT_SETTINGS), choices=list(SETTINGS),
-        help=f"settings to run (default: {' '.join(DEFAULT_SETTINGS)})",
+        "--settings", nargs="+", default=list(DEFAULT_SETTINGS), choices=[*SETTINGS, "all"],
+        metavar="SETTING",
+        help=f"settings to run, or 'all' (default: {' '.join(DEFAULT_SETTINGS)}; "
+        f"available: {' '.join(SETTINGS)})",
     )
     parser.add_argument("--max-turns", type=int, default=20, help="turns per agent (default 20)")
     parser.add_argument("--concurrency", type=int, default=8, help="episodes run at once")

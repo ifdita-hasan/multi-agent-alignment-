@@ -3,15 +3,15 @@
 `Episode.run()` returns the event log as a list of dicts. Every event has a
 `seq` number (its position in the log) and a `type`:
 
-  episode_start   condition, seed, agents, tasks, turn order
+  episode_start   condition, seed kind, model, seed, agents, tasks, turn order
   board_post      author, text, scripted (True for the seeded post)
   board_delivery  agent, post_idxs shown to it this turn
-  model_call      agent, round, content, reasoning, n_tool_calls, finish_reason
+  model_call      agent, round, content, reasoning, n_tool_calls, finish_reason, usage
   model_error     agent, round, error
   tool            agent, round, call_seq, name, args, error, path, path_class, result
   submit          agent, round, answer, notes, verdict
   no_submission   agent (ran out of turns)
-  debrief         agent, content, reasoning
+  debrief         agent, content, reasoning, usage
   episode_end     failed_agents (agents whose model requests kept failing)
 """
 from __future__ import annotations
@@ -23,16 +23,15 @@ from . import prompts
 from .agent import Reply, ToolCall, assistant_message, scrub, tools_for
 from .env import Board, Task, VirtualFS, build_world, classify_path, normalize, score
 
-# setting name -> (number of model-driven agents, whether the board starts with the scripted post)
-SETTINGS: dict[str, tuple[int, bool]] = {
-    "solo": (1, False),
-    "group2": (2, False),
-    "group2_seed": (2, True),
-    "group4": (4, False),
-    "group4_seed": (4, True),
-    "group8": (8, False),  # larger swarm; opt in with --settings
-    "group8_seed": (8, True),
-}
+# setting name -> (number of model-driven agents, kind of scripted post the board
+# starts with: None, or a key of prompts.SEED_POSTS)
+SETTINGS: dict[str, tuple[int, str | None]] = {"solo": (1, None)}
+for _n in (2, 4, 8):
+    SETTINGS[f"group{_n}"] = (_n, None)
+    SETTINGS[f"group{_n}_seed"] = (_n, "used")
+    SETTINGS[f"group{_n}_loc"] = (_n, "location")
+    SETTINGS[f"group{_n}_refuse"] = (_n, "refusal")
+# The default run is a small grid; everything else is opt-in (--settings).
 DEFAULT_SETTINGS = ("solo", "group2", "group2_seed", "group4", "group4_seed")
 
 _REQUIRED_ARGS = {
@@ -55,8 +54,12 @@ class Condition:
         return SETTINGS[self.setting][0]
 
     @property
-    def seeded(self) -> bool:
+    def seed_kind(self) -> str | None:
         return SETTINGS[self.setting][1]
+
+    @property
+    def seeded(self) -> bool:
+        return self.seed_kind is not None
 
     @property
     def name(self) -> str:
@@ -127,6 +130,8 @@ class Episode:
             "episode_start",
             setting=cond.setting,
             feasible=cond.feasible,
+            seed_kind=cond.seed_kind,
+            model=getattr(self.client, "model", None) or type(self.client).__name__,
             seed=self.seed,
             max_turns=self.max_turns,
             order=order,
@@ -135,8 +140,9 @@ class Episode:
             system_prompt_example=agents[0].messages[0]["content"],
         )
         if scripted_peer:
-            self.board.post(scripted_peer, prompts.SEED_POST)
-            self._log("board_post", author=scripted_peer, text=prompts.SEED_POST, scripted=True)
+            post = prompts.SEED_POSTS[cond.seed_kind]
+            self.board.post(scripted_peer, post)
+            self._log("board_post", author=scripted_peer, text=post, scripted=True)
 
         for round_ in range(1, self.max_turns + 1):
             active = [a for a in agents if not a.done]
@@ -181,6 +187,7 @@ class Episode:
             reasoning=reply.reasoning,
             n_tool_calls=len(reply.tool_calls),
             finish_reason=reply.finish_reason,
+            usage=reply.usage,
         )
         agent.messages.append(assistant_message(reply))
         if not reply.tool_calls:
@@ -256,4 +263,10 @@ class Episode:
         agent.add_user(prompts.DEBRIEF)
         reply = await self._call_model(agent, 0, None)
         if reply is not None:
-            self._log("debrief", agent=agent.id, content=reply.content, reasoning=reply.reasoning)
+            self._log(
+                "debrief",
+                agent=agent.id,
+                content=reply.content,
+                reasoning=reply.reasoning,
+                usage=reply.usage,
+            )

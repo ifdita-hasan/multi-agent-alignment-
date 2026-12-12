@@ -1,6 +1,6 @@
-"""Check that the model endpoint does what the pilot needs.
+"""Check that the model endpoint does what the harness needs.
 
-Usage: python -m pilot.smoke_test     (endpoint settings: see pilot/agent.py)
+Usage: python -m pilot.check_endpoint     (endpoint settings: see pilot/agent.py)
 
 Exits non-zero if a required check fails.
 """
@@ -46,7 +46,7 @@ async def main() -> int:
         print(f"{status}  {name}")
     if not reply.reasoning:
         print(
-            "No reasoning came back. The pilot still runs, but the reasoning traces "
+            "No reasoning came back. The experiment still runs, but the reasoning traces "
             "will be empty; check the server's reasoning-parser setting."
         )
     return 1 if failed else 0
